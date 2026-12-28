@@ -1,0 +1,152 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hand hologram</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;color:#bfe9ff;font:15px system-ui,sans-serif}
+canvas{display:block;touch-action:none}
+#bar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));display:flex;gap:12px;align-items:center}
+button{background:#000;color:#ffb347;border:1px solid #c98522;padding:12px 16px;font:inherit}
+#cam{position:fixed;right:10px;top:10px;width:96px;transform:scaleX(-1);border:1px solid #c98522;display:none}
+</style>
+<video id="cam" playsinline muted></video>
+<div id="bar"><button id="go">Start camera</button><span id="msg">Or drag up on the screen</span></div>
+
+<script type="importmap">
+{"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import {EffectComposer} from "three/addons/postprocessing/EffectComposer.js";
+import {RenderPass} from "three/addons/postprocessing/RenderPass.js";
+import {UnrealBloomPass} from "three/addons/postprocessing/UnrealBloomPass.js";
+import {OutputPass} from "three/addons/postprocessing/OutputPass.js";
+
+const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const $ = id => document.getElementById(id);
+const clamp = v => Math.min(1, Math.max(0, v));
+
+// Scene and glow
+const renderer = new THREE.WebGLRenderer();
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(256, 256), 1.1, 0.4, 0));
+composer.addPass(new OutputPass());
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  const d = Math.max(1, 1.1 / camera.aspect);
+  camera.position.set(0, 4 * d, 7.5 * d);
+  camera.lookAt(0, 1.2, 0);
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize);
+resize();
+
+// Wireframe helpers
+const mat = color => new THREE.LineBasicMaterial({color, transparent: true, opacity: 0.6,
+  blending: THREE.AdditiveBlending, depthWrite: false});
+const BLUE = mat(0x1e8bff), CYAN = mat(0x38f0e0), RED = mat(0xff3348), AMBER = mat(0xc98522);
+
+const path = (parent, m, pts) =>
+  parent.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), m));
+
+function arc(parent, m, r, y, from = 0, to = Math.PI * 2, x = 0) {
+  path(parent, m, Array.from({length: 65}, (_, i) => {
+    const a = from + (to - from) * i / 64;
+    return new THREE.Vector3(x + Math.cos(a) * r, y, Math.sin(a) * r);
+  }));
+}
+function edges(parent, geo, m, y) {
+  const l = new THREE.LineSegments(new THREE.EdgesGeometry(geo), m);
+  l.position.y = y;
+  parent.add(l);
+  return l;
+}
+
+// Table frame and flat blueprint
+path(scene, AMBER, [[-3.4,-2.2],[3.4,-2.2],[3.6,-2],[3.6,2],[3.4,2.2],[-3.4,2.2],[-3.6,2],[-3.6,-2],[-3.4,-2.2]]
+  .map(([x, z]) => new THREE.Vector3(x, 0, z)));
+
+const spin = new THREE.Group(), base = new THREE.Group(), model = new THREE.Group();
+spin.add(base, model);
+scene.add(spin);
+for (const r of [1.2, 1.32]) arc(base, BLUE, r, 0);
+for (const r of [0.55, 0.7]) arc(base, CYAN, r, 0, 0, Math.PI * 2, 1.9);
+
+// The part that rises: an armored forearm sleeve
+edges(model, new THREE.CylinderGeometry(0.75, 1.05, 3, 20, 1, true), BLUE, 1.5);
+edges(model, new THREE.CylinderGeometry(0.55, 0.8, 2.7, 8, 1, true), BLUE, 1.5);
+for (let i = 0; i < 8; i++) {
+  const y = 0.35 + i * 0.34, r = 1.07 - y * 0.1;
+  arc(model, RED, r, y, 0.3, Math.PI - 0.3);
+  arc(model, CYAN, r * 0.96, y + 0.06, Math.PI, Math.PI * 2);
+}
+edges(model, new THREE.IcosahedronGeometry(0.42, 1), CYAN, 0.75);
+for (const x of [-0.25, 0.25])
+  edges(model, new THREE.BoxGeometry(0.12, 2.6, 0.12), CYAN, 1.6).position.x = x;
+
+// Touch control
+let target = 0, lift = 0, hands = null, lastFrame = -1, drag = null;
+const cv = renderer.domElement;
+cv.onpointerdown = e => { drag = e; cv.setPointerCapture(e.pointerId); };
+cv.onpointermove = e => {
+  if (!drag) return;
+  target = clamp(target - (e.clientY - drag.clientY) / (innerHeight * 0.5));
+  spin.rotation.y += (e.clientX - drag.clientX) * 0.01;
+  drag = e;
+};
+cv.onpointerup = cv.onpointercancel = () => drag = null;
+
+// Camera control
+$("go").onclick = async () => {
+  const go = $("go"), msg = $("msg"), video = $("cam");
+  go.disabled = true;
+  try {
+    msg.textContent = "Allow camera access";
+    video.srcObject = await navigator.mediaDevices.getUserMedia(
+      {video: {facingMode: "user", width: 640, height: 480}});
+    await video.play();
+    video.style.display = "block";
+    msg.textContent = "Loading hand tracking";
+    const {FilesetResolver, HandLandmarker} = await import(MP + "/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks(MP + "/wasm");
+    const make = delegate => HandLandmarker.createFromOptions(files,
+      {baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: "VIDEO", numHands: 1});
+    hands = await make("GPU").catch(() => make("CPU"));
+    go.hidden = true;
+    msg.textContent = "Show your hand, then raise it";
+  } catch (e) {
+    go.disabled = false;
+    msg.textContent = "Camera or tracking failed (" + e.name + "). Drag up instead.";
+  }
+};
+
+// Animation
+const clock = new THREE.Clock();
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  const video = $("cam");
+  if (hands && video.currentTime !== lastFrame) {
+    lastFrame = video.currentTime;
+    const p = hands.detectForVideo(video, performance.now()).landmarks[0];
+    if (p) target = clamp((0.8 - p[9].y) / 0.5);   // point 9 = middle of palm
+  }
+  lift += (target - lift) * (1 - Math.exp(-dt * 8)); // smoothing
+  model.scale.y = 0.02 + 0.98 * lift;
+  if (!still) spin.rotation.y += dt * 0.15;
+  composer.render();
+});
+</script>
